@@ -297,7 +297,7 @@ This product started with a simple GitHub discussion back in July 2024, where on
 - **Seeed Studio** - Hardware design and development
 - **LVGL** - Graphics library
 - **Adafruit** - Various Arduino libraries
-- **ARM** - CMSIS-DAP protocol
+- **ARM** - CMSIS-DAP protocol, carried over v2 bulk endpoints since 2026-12-25
 - **[啊猫啊狗晒太阳](https://space.bilibili.com/1155738723)** - [Design inspiration](https://www.bilibili.com/video/BV1Sc411273Y/) for the LED matrix
 
 ---

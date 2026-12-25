@@ -8,8 +8,8 @@ int getUSBDeviceState();
 
 void initDapLink(bool blocked = true);
 
-void set_report_callback(uint8_t report_id, hid_report_type_t report_type, uint8_t const* buffer, uint16_t bufsize);
-
-uint16_t get_report_callback(uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen);
+// The HID report callbacks that were here went with the transport on 2026-12-25. CMSIS-DAP v2 has
+// no reports: a packet arrives on a bulk endpoint and TinyUSB calls tud_vendor_rx_cb, which is a
+// callback of the stack's own and is not declared by this header.
 
 #endif

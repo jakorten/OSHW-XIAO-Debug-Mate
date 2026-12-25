@@ -86,8 +86,8 @@ cp -r ../1_Libraries/* ~/Arduino/libraries/
 > ℹ️ **Not needed on core 3.3.11.** Built with `USBMode=default`, `PartitionScheme=max_app_8MB` and
 > `PSRAM=opi` and none of the three edits below, the firmware compiles, flashes, and enumerates as
 > `CMSIS-DAP` on `0x0D28:0x0204` with a working SWD session. Verified on 2026-12-25 against a
-> XIAO nRF52840. Right after flashing the device still presents the ESP32-S3's native
-> USB-Serial/JTAG unit; one press of RESET switches it to TinyUSB.
+> XIAO nRF52840, first over CMSIS-DAP v1 and then over v2. Right after flashing the device still
+> presents the ESP32-S3's native USB-Serial/JTAG unit; one press of RESET switches it to TinyUSB.
 >
 > The three edits below are kept for the core versions that need them.
 
@@ -221,7 +221,39 @@ The firmware uses a **State Machine** architecture for managing different operat
 ### DAPLink (`DapLink.*`)
 - Implements CMSIS-DAP protocol
 - Provides SWD debugging interface
-- Handles USB HID communication
+- Carries it over **CMSIS-DAP v2**: a vendor-class interface with two bulk endpoints, named
+  `CMSIS-DAP v2 Interface`, which is the string probe-rs, OpenOCD and pyOCD look for
+
+#### Why v2 and not HID
+
+This was CMSIS-DAP v1 over USB HID until 2026-12-25. Both carry the same packets. HID is an
+interrupt transfer the host polls for on a fixed interval, which this firmware set to 2 ms, so
+every command cost at least that however small it was; bulk has no interval.
+
+Measured on a XIAO nRF52840, sampling one 32-bit variable while the target runs, nine runs of five
+seconds each:
+
+| Transport | Samples per second | Per sample |
+|---|---|---|
+| v1, HID, 2 ms interval | 230 | 4.10 ms |
+| v2, bulk | 1213 to 1242 in eight of nine runs | 0.77 ms |
+
+The packet size is 64 bytes either way, since this part is full speed. What fell away is the
+polling interval. One run in nine managed only 100 samples with no slower samples in it, and what
+held it up is not established.
+
+**Windows needs one thing this firmware cannot give it.** A Windows host binds the WinUSB driver by
+reading a Microsoft OS 2.0 descriptor offered through the BOS descriptor, and Arm specifies the
+interface GUID `{CDB3B5AD-293B-4663-AA36-1AAE46463776}` for CMSIS-DAP v2. The ESP32 Arduino core
+defines `tud_descriptor_bos_cb` and `tud_vendor_control_xfer_cb` itself in
+`cores/esp32/esp32-hal-tinyusb.c`, and its Microsoft descriptor is a `static const` array carrying
+WebUSB's GUID with no hook to replace it; a definition written in this firmware is dropped by the
+linker. macOS and Linux are unaffected, because every host matches the interface string instead. A
+Windows user can bind WinUSB by hand with Zadig.
+
+**Only v2 is built.** DAPLink ships firmware carrying both transports, and that is worth adding the
+day a host turns up that cannot do v2. It is not free here: the ESP32-S3 has five IN endpoints
+including endpoint 0, and endpoint 0 with the CDC pair and one bulk IN already uses four.
 
 ## 🔧 Key Functions
 

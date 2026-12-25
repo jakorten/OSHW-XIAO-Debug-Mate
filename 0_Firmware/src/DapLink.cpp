@@ -1,5 +1,29 @@
+// The USB side of the debugger: CMSIS-DAP v2 over bulk endpoints.
+//
+// This was CMSIS-DAP v1 over USB HID until 2026-12-25. Both carry the same packets, and the
+// difference is what the host has to do to move one: HID is an interrupt transfer the host polls
+// for on a fixed interval, which this firmware set to 2 ms, so every command cost at least that
+// however small it was. Bulk has no interval. The DAP layer below is untouched, because it never
+// knew which transport it was on: DAP_ExecuteCommand takes a request and fills a response.
+//
+// What makes it v2 rather than a bulk interface that happens to carry DAP packets is two things a
+// host looks for, and both are below:
+//
+//   * an interface of the vendor class whose string is "CMSIS-DAP v2 Interface". probe-rs and
+//     OpenOCD both find a probe by that string and both prefer v2 where they find it.
+//   * a Microsoft OS 2.0 descriptor naming the WinUSB driver and the GUID Arm specifies for
+//     CMSIS-DAP v2, so that Windows binds a driver without an INF file.
+//
+// Only v2 is built. DAPLink ships firmware carrying both, and that is worth adding the day a host
+// turns up that cannot do v2; it is not free here, because the ESP32-S3 has five IN endpoints
+// including endpoint 0, and EP0 with the CDC pair and one bulk IN already uses four.
+
 #include "DapLink.h"
 #include "USB.h"
+
+// For the vendor class, the BOS helpers and Adafruit_USBD_Interface. It arrived indirectly while
+// this file used Adafruit_USBD_HID; now that it does not, it is asked for by name.
+#include <Adafruit_TinyUSB.h>
 
 #include "Global.h"
 
@@ -7,52 +31,85 @@
 
 #define USBDevice TinyUSBDevice
 
-uint8_t const desc_hid_report[] =
-{
-    0x06, 0x00, 0xFF,                       /*  Usage Page (vendor defined) ($FF00) global */
-    0x09, 0x01,                             /*  Usage (vendor defined) ($01) local */
-    0xA1, 0x01,                             /*  Collection (Application) */
-    0x15, 0,                                /*  LOGICAL_MINIMUM (0) */
-    0x26, (0xFF&0xFF), ((0xFF>>8)&0xFF),    /* logical maximum = 255 */
-    0x75, 8,                                /*  REPORT_SIZE (8bit) */
-    // Input Report
-    0x95, 64,                               /*  Report Length (64 REPORT_SIZE) */
-    0x09, 0x01,                             /*  USAGE (Vendor Usage 1) */
-    0x81, (0<<0 | 1<<1 | 0<<2),             /*  Input(data,var,absolute) */
-    // Output Report
-    0x95, 64,                               /*  Report Length (64 REPORT_SIZE) */
-    0x09, 0x01,                             /*  USAGE (Vendor Usage 1) */
-    0x91, (0<<0 | 1<<1 | 0<<2),             /*  Output(data,var,absolute) */
-    // Feature Report
-    0x95, 1,                                /*  Report Length (1 REPORT_SIZE) */
-    0x09, 0x01,                             /*  USAGE (Vendor Usage 1) */
-    0xB1, (0<<0 | 1<<1 | 0<<2),             /*  Feature(data,var,absolute) */
-    0xC0                                    /*  END_COLLECTION	 */
+// Full speed on this part, so 64 bytes. The gain over HID is not the packet size, which is the
+// same, but that a bulk transfer waits for nothing.
+#define BULK_PACKET_SIZE 64
+
+// **Windows is not solved here, and this says so rather than looking as if it were.** A host on
+// Windows binds the WinUSB driver by reading a Microsoft OS 2.0 descriptor, which a device offers
+// through its BOS descriptor, and Arm specifies the interface GUID
+// {CDB3B5AD-293B-4663-AA36-1AAE46463776} for CMSIS-DAP v2.
+//
+// This build cannot supply either. The ESP32 Arduino core defines `tud_descriptor_bos_cb` and
+// `tud_vendor_control_xfer_cb` itself, in `cores/esp32/esp32-hal-tinyusb.c`, and its Microsoft
+// descriptor is a `static const` array carrying WebUSB's GUID with no hook to replace it. A
+// definition written here is dropped by the linker, which is how this was found: both were in the
+// map file at address zero while the core's was the one placed.
+//
+// What that costs is Windows and nothing else. probe-rs, OpenOCD and pyOCD all find a probe by the
+// interface string below, which every platform reads; the GUID only decides how Windows binds a
+// driver, and a Windows user can bind WinUSB by hand. Solving it properly means a hook in the
+// Arduino core rather than a change here.
+
+//--------------------------------------------------------------------------------------------
+// The interface
+//--------------------------------------------------------------------------------------------
+
+// A vendor-class interface that is nothing but CMSIS-DAP v2: two bulk endpoints and the name a
+// host looks for. Written here rather than borrowed from Adafruit's WebUSB class for the reason
+// given above, and because an interface that does one thing is one thing to read.
+class CmsisDapV2 : public Adafruit_USBD_Interface {
+public:
+    CmsisDapV2() {
+        setStringDescriptor("CMSIS-DAP v2 Interface");
+    }
+
+    bool begin() {
+        if (!USBDevice.addInterface(*this)) {
+            return false;
+        }
+        // USB 2.1, which is what a host reads before it asks for a BOS descriptor at all. It is
+        // set even though this build's BOS is the core's, because the version is what a host uses
+        // to decide whether to ask, and the day the core grows a hook it should already be asking.
+        USBDevice.setVersion(0x0210);
+        return true;
+    }
+
+    uint16_t getInterfaceDescriptor(uint8_t itfnum_unused, uint8_t *buf, uint16_t bufsize) {
+        (void)itfnum_unused;
+
+        if (!buf) {
+            return TUD_VENDOR_DESC_LEN;
+        }
+
+        uint8_t const itfnum = USBDevice.allocInterface(1);
+        uint8_t const ep_in = USBDevice.allocEndpoint(TUSB_DIR_IN);
+        uint8_t const ep_out = USBDevice.allocEndpoint(TUSB_DIR_OUT);
+
+        uint8_t desc[] = {
+            TUD_VENDOR_DESCRIPTOR(itfnum, _strid, ep_out, ep_in, BULK_PACKET_SIZE)};
+        uint16_t const len = sizeof(desc);
+
+        if (bufsize < len) {
+            return 0;
+        }
+        memcpy(buf, desc, len);
+
+        return len;
+    }
 };
 
-static uint32_t free_count;
-static uint32_t send_count;
+static CmsisDapV2 usb_dap;
 
-static uint32_t recv_idx;
-static uint32_t send_idx;
-static volatile uint8_t  USB_ResponseIdle;
-
-// define usb_hid
-Adafruit_USBD_HID usb_hid;
-
-static uint8_t USB_Request[DAP_PACKET_COUNT][DAP_PACKET_SIZE];  // Request  Buffer
-uint8_t rawhidResponse[DAP_PACKET_SIZE];
+static uint8_t dap_response[DAP_PACKET_SIZE];
 bool daplinkStatus = true;
-
-#define FREE_COUNT_INIT          (DAP_PACKET_COUNT)
-#define SEND_COUNT_INIT          0
 
 int getUSBDeviceState() {
     if (!USBDevice.isInitialized()) {
         return -1;
     }
 
-    if (USBDevice.mounted() && usb_hid.ready()) {
+    if (USBDevice.mounted() && tud_vendor_mounted()) {
         return 1;
     }
 
@@ -66,22 +123,14 @@ void initDapLink(bool blocked) {
     USB.begin();
 
     USBDevice.setProductDescriptor("CMSIS-DAP");
-    USBDevice.setID(0x0D28,0x0204);
+    USBDevice.setID(0x0D28, 0x0204);
 
     if (!USBDevice.isInitialized()) {
         USBDevice.begin(0);
     }
 
-    usb_hid.enableOutEndpoint(true);
-    usb_hid.setPollInterval(2);
-    usb_hid.setBootProtocol(0);
-    usb_hid.setStringDescriptor("CMSIS-DAP");
-    usb_hid.setReportDescriptor(desc_hid_report, sizeof(desc_hid_report));
-    usb_hid.setReportCallback(get_report_callback, set_report_callback);
-
-    int ret = usb_hid.begin();
-    if (!ret) {
-        ShowSerial.println("usb hid begin failed");
+    if (!usb_dap.begin()) {
+        ShowSerial.println("CMSIS-DAP v2 interface could not be added");
     }
 
     if (USBDevice.mounted()) {
@@ -94,7 +143,7 @@ void initDapLink(bool blocked) {
     if (blocked) {
         // wait until device mounted
         int cnt = 0;
-        while( !USBDevice.mounted() ) {
+        while (!USBDevice.mounted()) {
             delay(10);
             if (++cnt >= 300) {
                 daplinkStatus = false;
@@ -104,65 +153,39 @@ void initDapLink(bool blocked) {
     }
 
     DAP_Setup();
-
-    recv_idx = 0;
-    send_idx = 0;
-    USB_ResponseIdle = 1;
-    free_count = FREE_COUNT_INIT;
-    send_count = SEND_COUNT_INIT;
 }
 
-void hid_send_packet()
-{
-    if (send_count) {
-        send_count--;
-        usb_hid.sendReport(0, USB_Request[0], DAP_PACKET_SIZE);
-        send_idx = (send_idx + 1) % DAP_PACKET_COUNT;
-        free_count++;
+//--------------------------------------------------------------------------------------------
+// Moving the packets
+//--------------------------------------------------------------------------------------------
+
+// One command in, one answer out. The buffer handed in is the endpoint's own, so the packet is
+// used from there and what the stack also put in the receive queue is dropped: keeping both would
+// mean the queue filling and the host being made to wait for room that nothing was reading.
+//
+// **The answer is as long as the answer is.** The HID transport this replaces always sent 64 bytes
+// because a HID report has one size; a bulk reply is not padded, and DAP_ExecuteCommand says how
+// long it is in the low half of what it returns. Sending 64 every time would have the host reading
+// a reply with trailing bytes that mean nothing.
+extern "C" void tud_vendor_rx_cb(uint8_t itf, uint8_t const *buffer, uint16_t bufsize) {
+    if (bufsize == 0) {
+        tud_vendor_n_read_flush(itf);
+        return;
     }
-}
 
-// Invoked when received GET_REPORT control request
-// Application must fill buffer report's content and return its length.
-// Return zero will cause the stack to STALL request
-uint16_t get_report_callback(uint8_t report_id, hid_report_type_t report_type, uint8_t* buffer, uint16_t reqlen)
-{
-    return (0);
-}
-
-// Invoked when received SET_REPORT control request or
-// received data on OUT endpoint ( Report ID = 0, Type = 0 )
-void set_report_callback(uint8_t report_id, hid_report_type_t report_type, uint8_t const* buffer, uint16_t bufsize)
-{
-    int i;
-    // main_led_state_t led_next_state = MAIN_LED_FLASH;
-    switch (report_type) {
-        case 0:
-        case 2:
-            if (bufsize == 0) {
-                break;
-            }
-
-            if (buffer[0] == ID_DAP_TransferAbort) {
-                DAP_TransferAbort = 1;
-                break;
-            }
-
-            // Store data into request packet buffer
-            // If there are no free buffers discard the data
-            if (free_count > 0) {
-                free_count--;
-                memcpy(USB_Request[recv_idx], buffer, bufsize);
-                DAP_ExecuteCommand(buffer, USB_Request[recv_idx]);
-                recv_idx = (recv_idx + 1) % DAP_PACKET_COUNT;
-                send_count++;
-                if (USB_ResponseIdle) {
-                    hid_send_packet();
-                }
-            }
-            break;
-
-        case HID_REPORT_FEATURE:
-            break;
+    if (buffer[0] == ID_DAP_TransferAbort) {
+        DAP_TransferAbort = 1;
+        tud_vendor_n_read_flush(itf);
+        return;
     }
+
+    uint32_t const result = DAP_ExecuteCommand(buffer, dap_response);
+    uint16_t const answered = (uint16_t)(result & 0xFFFFU);
+
+    if (answered > 0) {
+        tud_vendor_n_write(itf, dap_response, answered);
+        tud_vendor_n_flush(itf);
+    }
+
+    tud_vendor_n_read_flush(itf);
 }

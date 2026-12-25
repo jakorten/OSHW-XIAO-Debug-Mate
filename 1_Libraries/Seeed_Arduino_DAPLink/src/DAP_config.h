@@ -115,7 +115,16 @@ Provides definitions about:
 /// This configuration settings is used to optimized the communication performance with the
 /// debugger and depends on the USB peripheral. For devices with limited RAM or USB buffer the
 /// setting can be reduced (valid range is 1 .. 255). Change setting to 4 for High-Speed USB.
-#define DAP_PACKET_COUNT        1              ///< Buffers: 64 = Full-Speed, 4 = High-Speed.
+#define DAP_PACKET_COUNT        8              ///< Buffers: 64 = Full-Speed, 4 = High-Speed.
+// Raised from 1 on 2026-12-25 with the move to CMSIS-DAP v2. One buffer means one command in
+// flight, which is all a 2 ms polling interval allowed anyway; over bulk a host can have several
+// outstanding. Eight is what the Raspberry Pi debugprobe firmware uses.
+//
+// **It buys nothing until the USB queue grows, which is not set here.** The build's own sdkconfig
+// says CONFIG_TINYUSB_VENDOR_RX_BUFSIZE=64 and TX the same, which is one packet each way, so the
+// host cannot have a second command waiting however deep this queue is. Read out of
+// /tmp/xdm-build/sdkconfig on 2026-12-25 rather than assumed. The value comes from the ESP32
+// Arduino core and changing it is that core's business, not this firmware's.
 
 /// Indicate that UART Serial Wire Output (SWO) trace is available.
 /// This information is returned by the command \ref DAP_Info as part of <b>Capabilities</b>.
