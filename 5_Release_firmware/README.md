@@ -6,8 +6,26 @@ This directory contains pre-compiled firmware binaries for the XIAO Debug Mate.
 
 | Version | File | Size | Release Date | Status |
 |---------|------|------|--------------|--------|
-| **v1.1** | `firmware-v1.1.bin` | 5.2 MB | 2025 | ✅ **Latest** |
+| **v1.2** | `firmware-v1.2.bin` | 5.1 MB | 2026-12-25 | ✅ **Latest** |
+| v1.1 | `firmware-v1.1.bin` | 5.2 MB | 2025 | |
 | v1.0 | `firmware-v1.0.bin` | 8.0 MB | 2025 | Factory Version |
+
+### What v1.2 is
+
+A build of this repository as it stands, made with `arduino-cli` and ESP32 core 3.3.11; the recipe
+is in [`0_Firmware/README.md`](../0_Firmware/README.md). It carries one thing v1.1 does not: **the
+USB serial number**, from commit `97cee0d` of 2026-07-10, which takes the factory MAC through
+`ESP.getEfuseMac()` and hands it to `TinyUSBDevice.setSerialDescriptor`. v1.0 and v1.1 are from 2025
+and predate that commit, so a probe flashed from them reports no serial number at all.
+
+Without one, host software cannot tell this probe from another of the same kind: a tool that selects
+a probe by serial number has nothing to match, and with two probes attached it has to refuse. The
+USB port path is not a substitute, because it says where the probe was plugged in rather than which
+probe it is.
+
+Right after flashing, the device presents the ESP32-S3's native USB-Serial/JTAG unit on
+`0x303A:0x1001`, which reads like a failure and is download mode. One press of RESET switches it to
+TinyUSB, after which it enumerates as `CMSIS-DAP` on `0x0D28:0x0204` with its serial number.
 
 ## 🚀 Quick Flash
 
