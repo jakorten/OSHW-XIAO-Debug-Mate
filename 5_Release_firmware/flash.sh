@@ -82,32 +82,51 @@ echo -e "   Using: ${GREEN}$ESPTOOL${NC}"
 echo ""
 
 # Auto-detect serial port
+#
+# The port is the one an ESP32-S3 actually answers on, and not the first name the glob returns.
+# Taking the first cost a failed flash on 2026-12-26: a Zephyr board on the same machine enumerated
+# as /dev/cu.usbmodem101, which sorts before the Debug Mate's own /dev/cu.usbmodem1101, so esptool
+# spent its attempts talking to a board that was never going to answer and reported "No serial data
+# received". That message names the symptom and the cause was the choice made here.
+#
+# So each candidate is asked, with one attempt and a short timeout, and the first that identifies
+# itself as an ESP32-S3 is the one used. A machine with one device answers as quickly as before; a
+# machine with several no longer flashes into the dark.
 echo -e "${BLUE}🔍 Detecting serial port...${NC}"
 PORT=""
 
-# macOS: look for cu.usbmodem* or cu.usbserial*
 if [[ "$(uname)" == "Darwin" ]]; then
-    for p in /dev/cu.usbmodem* /dev/cu.usbserial* /dev/cu.wchusbserial*; do
-        if [[ -e "$p" ]]; then
-            PORT="$p"
-            break
-        fi
-    done
-# Linux: look for ttyUSB* or ttyACM*
+    CANDIDATES=(/dev/cu.usbmodem* /dev/cu.usbserial* /dev/cu.wchusbserial*)
 else
-    for p in /dev/ttyUSB* /dev/ttyACM*; do
-        if [[ -e "$p" ]]; then
-            PORT="$p"
-            break
-        fi
-    done
+    CANDIDATES=(/dev/ttyUSB* /dev/ttyACM*)
+fi
+
+for p in "${CANDIDATES[@]}"; do
+    if [[ ! -e "$p" ]]; then
+        continue
+    fi
+    echo -e "   Asking ${YELLOW}$p${NC}..."
+    # chip_id writes nothing and reads nothing from flash, so asking a port that turns out to be
+    # something else leaves it as it was.
+    if "$ESPTOOL" --chip esp32s3 --port "$p" --connect-attempts 1 chip_id > /dev/null 2>&1; then
+        PORT="$p"
+        break
+    fi
+done
+
+if [[ -z "$PORT" ]]; then
+    echo ""
+    echo -e "${YELLOW}⚠️  No ESP32-S3 answered on any serial port.${NC}"
+    echo -e "   Hold BOOT, press RESET, release BOOT, and run this again."
+    echo -e "   In download mode the device appears as a new port; that is the one it will find."
+    echo ""
 fi
 
 if [[ -z "$PORT" ]]; then
-    echo -e "${YELLOW}⚠️  No serial port auto-detected. esptool will try to find it.${NC}"
+    echo -e "${YELLOW}⚠️  Letting esptool look for itself.${NC}"
     PORT_ARG=""
 else
-    echo -e "   Found: ${GREEN}$PORT${NC}"
+    echo -e "   Answered: ${GREEN}$PORT${NC}"
     PORT_ARG="--port \"$PORT\""
 fi
 echo ""

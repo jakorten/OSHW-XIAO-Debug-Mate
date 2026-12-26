@@ -23,6 +23,22 @@
 #include "uart.h"
 #include "DAP.h"
 
+// One current reading from the probe's own meter, with the time it was taken.
+//
+// **Declared here and defined in the firmware**, because the chip, the pins and the units are the
+// board's business and this file is the transport's. Weak and answering nothing, so that a build
+// without that firmware still links and the command answers as an unknown command rather than
+// failing to build.
+//
+// `DAP.cpp` cannot be the place for this: `DAP_config.h` defines `__weak` to nothing, so both
+// `DAP_ProcessVendorCommand` and `DAP_ProcessVendorCommandEx` are strong definitions and neither
+// can be replaced from outside this library. That is why the command is added here instead of
+// overridden from the sketch.
+extern "C" __attribute__((weak)) uint32_t currentReading(uint8_t *response) {
+    (void)response;
+    return 0;
+}
+
 // Process DAP Vendor command and prepare response
 // Default function (can be overridden)
 //   request:  pointer to request data
@@ -38,6 +54,19 @@ uint32_t DAP_ProcessVendorCommand(const uint8_t *request, uint8_t *response) {
        *response++ = strlen(FOO);
        strcpy((char *)response, FOO);
        return (strlen(FOO) + 2);
+   }
+
+   // One reading from the current meter on the board, for a host that wants to put it on a time
+   // axis beside what it reads from the target. Added for the XIAO Debug Mate on 2026-12-26; see
+   // `CurrentCommand.cpp` in the firmware for the answer's shape and for why this is a vendor
+   // command rather than a line over the USB serial.
+   if (*request == ID_DAP_Vendor1) {
+       const uint32_t answered = currentReading(response);
+       if (answered > 0) {
+           return answered;
+       }
+       *response = ID_DAP_Invalid;
+       return (1);
    }
 
    // else return invalid command

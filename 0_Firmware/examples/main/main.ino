@@ -17,6 +17,7 @@
 #include "frame.h"
 
 #include <Adafruit_INA228.h>
+#include "CurrentCommand.h"
 
 #define DRAW_BUF_SIZE (TFT_HOR_RES * TFT_VER_RES / 10 * (LV_COLOR_DEPTH / 8))
 uint32_t draw_buf[DRAW_BUF_SIZE / 4];
@@ -139,6 +140,11 @@ void initINA228() {
     // set the time over which to measure the current and bus voltage
     ina228.setVoltageConversionTime(INA228_TIME_150_us);
     ina228.setCurrentConversionTime(INA228_TIME_280_us);
+
+    // The host can ask for a reading over CMSIS-DAP from here on. Set after the chip is configured
+    // and not before: a reading taken with the default averaging and conversion time would be a
+    // different measurement answered by the same command.
+    currentCommandUses(&ina228);
 }
 
 void setup() {
