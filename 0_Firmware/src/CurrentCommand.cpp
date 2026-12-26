@@ -38,27 +38,47 @@
 // library and the case had to be added there.
 #define ID_DAP_VendorCurrentNow ID_DAP_Vendor1
 
-// How long to wait for the chip to finish a conversion before answering with what it last had.
+// The longest a request may ask this to wait for a fresh conversion.
 //
 // One averaged reading is 16 conversions of 280 us for current and 150 us for voltage, so about
-// 6.9 ms, and a request arriving just after a conversion started waits most of that. Ten is that
-// with room; a request is answered either way, and whether the reading was fresh is in the status
-// byte rather than in a timeout the host cannot see.
-static const uint32_t WAIT_FOR_A_CONVERSION_MS = 10;
+// 6.9 ms. A request may ask for less, including none, and a cap is here so that a host asking for
+// a second does not hold the DAP thread for a second: debugging goes through the same thread.
+static const uint8_t THE_LONGEST_WAIT_MS = 50;
 
 // The chip, handed over at startup. Null until then, which the status byte says rather than the
 // command faulting.
 static Adafruit_INA228 *the_chip = nullptr;
 
-void currentCommandUses(Adafruit_INA228 *chip) { the_chip = chip; }
+// Which shunt full-scale range the chip was configured for, read once.
+//
+// It decides the shunt voltage's own scale, 312.5 nV a count against 78.125 nV, and a host reading
+// nanovolts has no way to ask. Read at startup and not per reading, because it is set once in
+// `initINA228` and reading it again would be an I2C transaction per sample for an answer that
+// cannot have changed.
+static uint8_t the_adc_range = 0;
+
+void currentCommandUses(Adafruit_INA228 *chip) {
+    the_chip = chip;
+    the_adc_range = (chip != nullptr && chip->getADCRange()) ? 1 : 0;
+}
 
 // What the status byte says.
+//
+// **The flag this reads is not a reliable mark of a new conversion while something else is reading
+// the chip.** The INA228 clears its conversion-ready flag when the register carrying it is read,
+// and the display task reads the same chip about thirty times a second whenever the power screen is
+// up. So `READING_IS_THE_LAST_ONE` means this command did not see the flag, which is a weaker
+// statement than "this is a repeat": the display may have taken it. Measured on 2026-12-26: with a
+// 10 ms wait, 2 of 20 readings saw the flag while the gaps on the probe's own clock averaged
+// 12.8 ms, which is the round trip plus the wait rather than the chip's 6.9 ms conversion.
+//
+// A host that needs to know whether two readings are the same conversion should compare the shunt
+// counts, which this answer carries, rather than trust this byte.
 enum : uint8_t {
-    // The reading is from a conversion that finished after the request arrived.
+    // The reading is from a conversion whose flag this command saw.
     READING_IS_FRESH = 0,
-    // The chip did not report a new conversion in time; the reading is whatever its registers last
-    // held. Said rather than hidden, because a host averaging over these would otherwise count one
-    // conversion twice without knowing.
+    // The flag was not seen within the time the request allowed. The reading is whatever the
+    // registers held.
     READING_IS_THE_LAST_ONE = 1,
     // No chip. Nothing was read and the fields that follow are zero.
     THERE_IS_NO_CHIP = 2,
@@ -83,7 +103,14 @@ static uint8_t *put64(uint8_t *into, int64_t value) {
     return into;
 }
 
-// One reading: 0x81, a status byte, the time, three values and the range.
+// One reading: 0x81, a status byte, the time, three values, the range and the shunt scale.
+//
+// **The request is two bytes**, `0x81` and how many milliseconds this may wait for the chip's
+// conversion-ready flag, capped at 50. Zero means answer at once with whatever the registers hold,
+// which is what a host measuring the path's own rate asks for; a host wanting one conversion per
+// answer asks for ten. The second byte is required rather than optional because the dispatch is
+// handed a pointer and not a length, so a byte the host did not send would be whatever the endpoint
+// buffer held last.
 //
 //   [0]      0x81
 //   [1]      status, as above
@@ -92,14 +119,15 @@ static uint8_t *put64(uint8_t *into, int64_t value) {
 //   [14..17] shunt voltage, nanovolts, signed 32-bit
 //   [18..21] current as the chip reports it, microamperes, signed 32-bit, no correction applied
 //   [22]     MOS1, [23] MOS2: which of the three ranges the hardware is in
+//   [24]     the shunt full-scale range: 0 is 312.5 nV a count, 1 is 78.125 nV
 //
-// Twenty-four bytes, which fits one packet of any CMSIS-DAP transport.
+// Twenty-five bytes, which fits one packet of any CMSIS-DAP transport.
 //
-// **The time is read after the conversion is known to be done and before the registers are read.**
-// It is therefore the time of the first register read and not of the conversion itself; the two are
-// one I2C transaction apart, which at 400 kHz is tens of microseconds. That is the resolution this
-// answer actually has, and a host should not read more into the microsecond field than that.
-extern "C" uint32_t currentReading(uint8_t *response) {
+// **The time is read before the registers and after any wait.** It is therefore the time of the
+// first register read and not of the conversion itself; the two are one I2C transaction apart,
+// which at 400 kHz is tens of microseconds. That is the resolution this answer has, and a host
+// should not read more into the microsecond field than that.
+extern "C" uint32_t currentReading(const uint8_t *request, uint8_t *response) {
     uint8_t *at = response;
     *at++ = ID_DAP_VendorCurrentNow;
 
@@ -111,32 +139,48 @@ extern "C" uint32_t currentReading(uint8_t *response) {
         at = put32(at, 0);
         *at++ = 0;
         *at++ = 0;
+        *at++ = 0;
         return (uint32_t)(at - response);
     }
 
-    // Waited for rather than assumed: `conversionReady` clears when read, so a host polling faster
-    // than the chip converts gets the same reading twice and is told which of the two it has.
-    const uint32_t until = millis() + WAIT_FOR_A_CONVERSION_MS;
+    uint8_t wait_ms = request[1];
+    if (wait_ms > THE_LONGEST_WAIT_MS) {
+        wait_ms = THE_LONGEST_WAIT_MS;
+    }
+
     bool fresh = false;
-    while (millis() < until) {
-        if (the_chip->conversionReady()) {
-            fresh = true;
-            break;
+    if (wait_ms > 0) {
+        const uint32_t until = millis() + wait_ms;
+        while (millis() < until) {
+            if (the_chip->conversionReady()) {
+                fresh = true;
+                break;
+            }
         }
+    } else {
+        fresh = the_chip->conversionReady();
     }
     *at++ = fresh ? READING_IS_FRESH : READING_IS_THE_LAST_ONE;
 
     const int64_t when = esp_timer_get_time();
-    const float bus_mV = the_chip->readBusVoltage();
+    // Already microvolts: the library's `readBusVoltage` multiplies the register by the 195.3125 uV
+    // the datasheet gives per count, whatever its own comment says about volts. Multiplying by a
+    // thousand here saturated the field at 2147.4836 V, which is what 2^31 microvolts is, and that
+    // is how the mistake showed on the first run.
+    const float bus_uV = the_chip->readBusVoltage();
+    // Millivolts, so nanovolts is a thousand times it.
     const float shunt_mV = the_chip->readShuntVoltage();
+    // Milliamperes, from the chip's CURRENT register and its own calibration, with none of the
+    // firmware's fitted correction applied.
     const float current_mA = the_chip->readCurrent();
 
     at = put64(at, when);
-    at = put32(at, (int32_t)lrintf(bus_mV * 1000.0f));
+    at = put32(at, (int32_t)lrintf(bus_uV));
     at = put32(at, (int32_t)lrintf(shunt_mV * 1000000.0f));
     at = put32(at, (int32_t)lrintf(current_mA * 1000.0f));
     *at++ = (uint8_t)digitalRead(MOS1_PIN);
     *at++ = (uint8_t)digitalRead(MOS2_PIN);
+    *at++ = the_adc_range;
 
     return (uint32_t)(at - response);
 }

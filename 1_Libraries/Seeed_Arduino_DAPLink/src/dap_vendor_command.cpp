@@ -34,7 +34,9 @@
 // `DAP_ProcessVendorCommand` and `DAP_ProcessVendorCommandEx` are strong definitions and neither
 // can be replaced from outside this library. That is why the command is added here instead of
 // overridden from the sketch.
-extern "C" __attribute__((weak)) uint32_t currentReading(uint8_t *response) {
+extern "C" __attribute__((weak)) uint32_t currentReading(const uint8_t *request,
+                                                         uint8_t *response) {
+    (void)request;
     (void)response;
     return 0;
 }
@@ -61,9 +63,11 @@ uint32_t DAP_ProcessVendorCommand(const uint8_t *request, uint8_t *response) {
    // `CurrentCommand.cpp` in the firmware for the answer's shape and for why this is a vendor
    // command rather than a line over the USB serial.
    if (*request == ID_DAP_Vendor1) {
-       const uint32_t answered = currentReading(response);
+       const uint32_t answered = currentReading(request, response);
        if (answered > 0) {
-           return answered;
+           // Two bytes of request: the command and how long it may wait. Said in the high half,
+           // which is what DAP_ProcessCommand's callers use to find the next command in a packet.
+           return ((2U << 16) | answered);
        }
        *response = ID_DAP_Invalid;
        return (1);
